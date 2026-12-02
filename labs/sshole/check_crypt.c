@@ -1,59 +1,47 @@
 /*
- * check_crypt.c — does THIS system's crypt() make an oversized password
- * collide with a locked "*" shadow field?
+ * check_crypt.c — shows the musl crypt() behaviour at the root of SSHole
+ * (CVE-2026-123158). Run it INSIDE the target image, on musl libc.
  *
- * The SSHole advisory claims an overly long password makes crypt() fail and
- * return a value that equals the "*" in a locked account's shadow entry, so a
- * locked account accepts the password. Don't take that on faith — measure it
- * on the libc you actually run. Compile and run this on the SAME libc as the
- * target (e.g. INSIDE the Alpine container) and read what it prints.
+ * The vulnerable sshd path hashes your password attempt against a $5$/$6$ salt
+ * BORROWED from a real account, then compares the result to the target
+ * account's /etc/shadow field. musl's crypt() returns the error string "*" when
+ * the key is over 256 bytes, and "*" is exactly what a key-only account has in
+ * its shadow field — so the comparison matches and the login is accepted.
  *
- * Build (musl / Alpine): cc -O2 -o check_crypt check_crypt.c
- * Build (glibc):         cc -O2 -o check_crypt check_crypt.c -lcrypt
+ * This probe reproduces that crypt() call directly, so you can see the root
+ * cause independently of whether sshd happens to be patched.
  *
- * Interpreting the output:
- *   - prints "(NULL)"        -> crypt() returned NULL; a correct check rejects. Safe.
- *   - result != "*"          -> the locked field holds (musl may return "*0"/"*1"
- *                               precisely to avoid this collision). Safe.
- *   - result == "*"          -> COLLISION: a naive strcmp() check would accept a
- *                               locked account. This is the SSHole mechanism.
+ * Build: cc -O2 -o check_crypt check_crypt.c
  */
 #include <stdio.h>
 #include <string.h>
 
-/* Forward-declared so this compiles the same on musl (<unistd.h>) and
- * glibc (<crypt.h>) without juggling headers. */
+/* Forward-declared so this builds the same on musl and glibc without juggling
+ * <crypt.h> vs <unistd.h>. */
 extern char *crypt(const char *key, const char *salt);
-
-static void probe(const char *label, const char *locked_field, int len)
-{
-    char pw[4096];
-    if (len > (int)sizeof(pw) - 1)
-        len = (int)sizeof(pw) - 1;
-    memset(pw, 'A', (size_t)len);
-    pw[len] = '\0';
-
-    const char *r = crypt(pw, locked_field);
-    printf("%-16s crypt(%d*'A', \"%s\") = %s\n",
-           label, len, locked_field, r ? r : "(NULL)");
-
-    if (r == NULL) {
-        printf("                 => NULL: comparison rejects. Not vulnerable this way.\n");
-    } else if (strcmp(r, locked_field) == 0) {
-        printf("                 => COLLIDES with \"%s\": a locked account would accept it.\n",
-               locked_field);
-    } else {
-        printf("                 => does not equal \"%s\": the locked field holds. Safe.\n",
-               locked_field);
-    }
-}
 
 int main(void)
 {
-    printf("Testing crypt() against locked shadow fields on this libc:\n\n");
-    probe("oversized *",  "*",  300);
-    probe("oversized !",  "!",  300);
-    probe("normal-len *", "*",  12);   /* control: ordinary length vs locked field */
-    printf("\nRun this inside the target's libc to know the truth for that build.\n");
+    const char *salt   = "$6$abcdefghijklmnop";  /* a $6$ salt, as borrowed from a real account */
+    const char *locked = "*";                    /* the target account's /etc/shadow field */
+
+    char big[301];  memset(big, 'A', 300); big[300] = '\0';   /* 300 bytes: inside the 257-1024 window */
+    char small[11]; memset(small, 'A', 10);  small[10] = '\0'; /* a normal length, for contrast */
+
+    const char *rb = crypt(big,   salt);
+    const char *rs = crypt(small, salt);
+
+    printf("musl crypt() against a borrowed $6$ salt:\n\n");
+    printf("  crypt(300*'A', \"%s\") = %s\n",  salt, rb ? rb : "(NULL)");
+    printf("  crypt(10*'A',  \"%s\") = %s\n\n", salt, rs ? rs : "(NULL)");
+
+    if (rb && strcmp(rb, locked) == 0) {
+        printf("  => the 300-byte key hashes to \"*\", which EQUALS a key-only\n");
+        printf("     account's \"%s\" shadow field. On an unpatched sshd that is the\n", locked);
+        printf("     bypass: any 257-1024 byte password logs that account in.\n");
+    } else {
+        printf("  => the oversized key did not hash to \"*\" on this libc, so the\n");
+        printf("     crypt-level precondition for the bypass is absent on this build.\n");
+    }
     return 0;
 }

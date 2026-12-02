@@ -1,52 +1,75 @@
-# SSHole lab — an SSH server set up with the conditions the advisory describes.
+# SSHole lab (CVE-2026-123158) — a real reproduction of the OpenSSH password
+# authentication bypass on musl libc without PAM.
 #
-#   * Alpine base  -> musl libc (not glibc)
-#   * openssh-server as Alpine ships it -> built WITHOUT PAM
-#   * password authentication enabled
-#   * root left LOCKED: its /etc/shadow field is "*" (no password should match)
-#   * bob is a NEGATIVE CONTROL: a normal account with a real SHA-512 hash
+# Mechanism: non-PAM sshd hashes your password attempt with crypt() and compares
+# the result to the account's /etc/shadow field. For an account whose field is
+# just "*" (key-only / no password set), sshd borrows the $5$/$6$ salt of
+# ANOTHER account. musl's crypt() returns the literal string "*" when the key is
+# over 256 bytes long, so the "hash" of a 257–1024 byte password equals the "*"
+# field and the login succeeds.
 #
-# This image sets up the *conditions*. Whether an oversized password actually
-# bypasses authentication depends on the exact musl + OpenSSH version behaviour
-# on this base image — see README.md, and run check_crypt inside the container
-# to see what this libc's crypt() really does. Bind to loopback only.
+# Required (all of them): musl libc (Alpine) + OpenSSH < 10.6p2 on the non-PAM
+# path + PasswordAuthentication yes + a target account with "*" in /etc/shadow +
+# a second account with a real $5$/$6$ hash to donate the salt.
 #
-# FOR LOCAL, AUTHORISED, EDUCATIONAL USE ONLY.
+# Vulnerable version and account layout adapted from leonjza/sshhole-lab.
+#
+# AVAILABILITY: this downloads the PRE-FIX OpenSSH package (10.3_p1-r1; the 3.24
+# fix is r2). Alpine's CDN keeps only the current revision per branch, so r1 may
+# already be REMOVED. If the wget below 404s, the vulnerable package is gone from
+# the mirror — run the upstream prebuilt image instead (see README, section
+# "If the build can't fetch the vulnerable package").
+#
+# FOR LOCAL, AUTHORISED, EDUCATIONAL USE ONLY. Bind to loopback only.
 
-FROM alpine:3.19
+FROM alpine:3.24.1
 
-# Some networks (corporate TLS-inspecting proxies) break apk's HTTPS fetch with
-# a "certificate verify failed" error. apk verifies package signatures itself,
-# so fetching over plain HTTP is safe for this throwaway lab and sidesteps the
-# intercepted TLS. If HTTP is also blocked, trust your org's root CA instead —
-# see README.md ("Behind a corporate TLS proxy?").
+ARG ALPINE_MAIN_REPO=http://dl-cdn.alpinelinux.org/alpine/v3.24/main
+ARG OPENSSH_VERSION=10.3_p1-r1
+
+# Corporate TLS-inspecting proxies break apk/wget HTTPS with "certificate verify
+# failed". apk verifies package signatures itself, so HTTP is safe for a lab.
 RUN sed -i 's|https://|http://|g' /etc/apk/repositories
 
-RUN apk add --no-cache openssh-server shadow \
- && ssh-keygen -A
+# Fetch and install the exact pre-fix OpenSSH package set. The split packages
+# have exact-version interdependencies, so all three are pinned to one revision.
+RUN set -eux; \
+    arch="$(apk --print-arch)"; \
+    apk update; \
+    for p in openssh-server-pam openssh-server-common openssh-keygen; do \
+      wget -O "/tmp/$p.apk" "${ALPINE_MAIN_REPO}/${arch}/${p}-${OPENSSH_VERSION}.apk"; \
+    done; \
+    apk add \
+      /tmp/openssh-server-pam.apk \
+      /tmp/openssh-server-common.apk \
+      /tmp/openssh-keygen.apk; \
+    rm /tmp/*.apk; \
+    ssh-keygen -A
 
-# Password auth on; root login permitted; no PAM (Alpine's sshd has no PAM anyway).
-RUN sed -i \
-      -e 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' \
-      -e 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' \
-      -e 's/^#\?UsePAM.*/UsePAM no/' \
-      /etc/ssh/sshd_config
+# Vulnerable config: password auth on, and UsePAM no so sshd takes the raw
+# crypt() comparison path (the "without PAM" condition) on this PAM build.
+RUN set -eux; \
+    { printf '%s\n' 'PasswordAuthentication yes' 'UsePAM no'; cat /etc/ssh/sshd_config; } > /tmp/sshd_config; \
+    mv /tmp/sshd_config /etc/ssh/sshd_config
 
-# Lock root: put "*" in its shadow password field. A locked account is meant to
-# be unreachable by any password — that guarantee is exactly what SSHole breaks.
-RUN sed -i 's#^root:[^:]*:#root:*:#' /etc/shadow
+# Two accounts make the bug fire:
+#   alpine     — the TARGET: shadow field forced to "*" (key-only / no password).
+#   authsource — the salt DONOR: a real password hash sshd borrows the salt from.
+#                Its password is throwaway; it is never the account you log in to.
+RUN set -eux; \
+    adduser -D alpine; \
+    sed -i 's/^alpine:[^:]*:/alpine:*:/' /etc/shadow; \
+    adduser -D authsource; \
+    printf '%s\n' 'authsource:lab-only-throwaway' | chpasswd
 
-# Negative control: bob has a real password. The oversized string must NOT log
-# him in — his field holds a genuine $6$ hash, which never equals a sentinel.
-RUN adduser -D bob \
- && echo 'bob:correcthorse' | chpasswd
-
-# Optional: the empirical crypt() checker, so you can test from inside the image.
+# Empirical crypt() probe: shows the root cause from inside the target's libc.
 COPY check_crypt.c /root/check_crypt.c
-RUN apk add --no-cache --virtual .build gcc musl-dev \
- && cc -O2 -o /usr/local/bin/check_crypt /root/check_crypt.c \
- && apk del .build
+RUN set -eux; \
+    apk add --no-cache --virtual .build gcc musl-dev; \
+    cc -O2 -o /usr/local/bin/check_crypt /root/check_crypt.c; \
+    apk del .build
 
 EXPOSE 22
-# -e sends sshd logs to stderr so `docker logs sshole-lab` shows auth attempts.
-CMD ["/usr/sbin/sshd", "-D", "-e"]
+# sshd.pam is the binary from openssh-server-pam; UsePAM no keeps it on the
+# vulnerable crypt path. -e logs auth attempts to stderr (docker logs).
+CMD ["/usr/sbin/sshd.pam", "-D", "-e"]

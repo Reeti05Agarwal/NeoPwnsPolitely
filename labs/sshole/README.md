@@ -44,36 +44,38 @@ target *and* a `$6$` salt donor), not a lone `root:*`.
 
 | File | What it is |
 | --- | --- |
-| `Dockerfile` | Alpine + pinned pre-fix OpenSSH, `UsePAM no`, `alpine` (`*`) target + `authsource` salt donor. |
+| `Dockerfile` | Extends the upstream prebuilt vulnerable image and adds `check_crypt` (the pre-fix apk is no longer on Alpine's CDN). |
 | `sshole_poc.py` | Paramiko client: sends a 300-char password (twice by default) and runs a command on success. |
 | `check_crypt.c` | Prints what musl's `crypt()` returns for an oversized password against a `$6$` salt. |
 
-## Run it — option 1: build it yourself
+## Run it
+
+The vulnerable server is the upstream prebuilt image: Alpine removed the pre-fix
+OpenSSH package from its CDN, so it can no longer be installed with `apk` (the
+fetch 404s). Our `Dockerfile` bases off that image and adds `check_crypt`, so the
+usual commands still work:
 
 ```bash
 cd labs/sshole
 
-docker build --no-cache -t sshole-lab .
+docker build -t sshole-lab .
+docker rm -f sshole-lab 2>/dev/null
 docker run -d --name sshole-lab -p 127.0.0.1:8222:22 sshole-lab
 
 # Confirm the conditions: alpine locked to "*", authsource has a real hash.
 docker exec -it sshole-lab grep -E '^(alpine|authsource):' /etc/shadow
 ```
 
-## Run it — option 2: if the build can't fetch the vulnerable package
-
-Alpine's CDN keeps only the current revision of each package, so it may have
-removed the pre-fix `10.3_p1-r1` that the Dockerfile downloads. If
-`docker build` fails at the `wget` step with a 404, the package is gone from the
-mirror. Use the upstream prebuilt reproduction image instead — same account
-layout (`alpine` target, `authsource` donor), so the client below is unchanged:
+If you'd rather not add `check_crypt` and just want the vulnerable server, run
+the upstream image directly (same account layout, so the client below is
+unchanged):
 
 ```bash
 docker run --rm -d --name sshole-lab -p 127.0.0.1:8222:22 ghcr.io/leonjza/sshhole-lab:latest
 ```
 
-(It's a third-party image referenced from the NVD entry; you can read its
-`Dockerfile` at https://github.com/leonjza/sshhole-lab before running it.)
+Both pull a third-party image referenced from the NVD entry; you can read its
+source at https://github.com/leonjza/sshhole-lab first.
 
 ## The exploit, and the controls
 
@@ -106,18 +108,17 @@ On the vulnerable musl build it prints that `crypt(300*'A', "$6$…")` returns `
 
 ## Behind a corporate TLS proxy?
 
-If `docker build` fails with `certificate verify failed` while `apk`/`wget`
-fetches packages, your network runs a TLS-inspecting proxy whose root CA the
-container doesn't trust. Two fixes:
+If `docker build` fails with `certificate verify failed` while `apk` installs
+the compiler for `check_crypt`, your network runs a TLS-inspecting proxy whose
+root CA the container doesn't trust. Two fixes:
 
 1. **Fetch over HTTP (already the default here).** The Dockerfile rewrites
-   `/etc/apk/repositories` and the package mirror to `http://`. `apk` still
-   verifies package signatures cryptographically, so this is safe for a lab and
-   avoids the intercepted TLS.
+   `/etc/apk/repositories` to `http://`. `apk` still verifies package signatures
+   cryptographically, so this is safe for a lab and avoids the intercepted TLS.
 
 2. **Trust your org's root CA (needed if HTTP is also blocked, or you want
    HTTPS).** Export the proxy's root CA from your host and append it to the
-   image's bundle *before* any `apk`/`wget` call — appending directly avoids the
+   image's bundle *before* any `apk` call — appending directly avoids the
    chicken-and-egg of needing `apk` to install the certs first:
 
    ```bash

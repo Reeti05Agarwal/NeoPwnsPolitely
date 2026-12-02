@@ -1,0 +1,167 @@
+---
+title: "The upgrade window: WordPress core's own updater hands you RCE"
+description: CVE-2026-119977 is a TOCTOU race in WordPress core's full-package upgrade. For the few seconds a new version is staged in a predictable, web-accessible folder, an unauthenticated attacker can run the staged installer against their own database and reach code execution. Affected 4.7 to 7.1.3, fixed in 7.1.4, and in CISA KEV.
+date: 2026-12-02
+severity: high
+score: 8.1
+topics: [web, vulns]
+offensive: true
+references:
+  - { label: "CVE-2026-119977 (nvd.nist.gov)", href: "https://nvd.nist.gov/vuln/detail/CVE-2026-119977" }
+  - { label: "CVE-2026-119977 record (cve.org)", href: "https://www.cve.org/CVERecord?id=CVE-2026-119977" }
+  - { label: "CISA KEV entry", href: "https://www.cisa.gov/known-exploited-vulnerabilities-catalog?field_cve=CVE-2026-119977" }
+  - { label: "WordPress 7.1.4 security release", href: "https://wordpress.org/news/2026/10/wordpress-7-1-4/" }
+  - { label: "Wordfence advisory", href: "https://www.wordfence.com/threat-intel/vulnerabilities/id/4b4da0cf-d9f4-47c4-a0e8-6c4dc5a6f250?source=cve" }
+  - { label: "class WP_Upgrader (developer.wordpress.org)", href: "https://developer.wordpress.org/reference/classes/wp_upgrader/" }
+  - { label: "PoC kit — raoufmaklouf (github.com)", href: "https://github.com/raoufmaklouf/CVE-2026-119977-PoC-" }
+---
+
+<Responsible>Everything below describes a disclosed, patched vulnerability (CVE-2026-119977, fixed in WordPress 7.1.4) against a lab WordPress you own. Confirm the CVE id and the fixed version for your branch against the official WordPress advisory before acting on anything here, and only ever point a reproduction at a site you are authorized to test. Numbers come from the public advisory, not from a patch I verified line by line.</Responsible>
+
+On 3 November 2026 CISA added **CVE-2026-119977** to its Known Exploited Vulnerabilities catalog and gave federal agencies three days to act. The one-line summary is almost paradoxical: WordPress core's own update routine — the thing you run *to be safe* — opens a few-second window in which an unauthenticated stranger can take over the server. No plugin, no theme, no stolen password. The hole is in the upgrade itself.
+
+This post is about why that window exists, what actually happens inside it, who it affects, and what it costs a business. The headline calls it a "race condition," which is correct but unhelpful. The useful version is a story about *where WordPress puts files while it updates*.
+
+## 1. First, how WordPress updates itself
+
+When WordPress applies a **full-package core upgrade** — the complete `.zip`, not a trickle of patched files — it runs through `Core_Upgrader`, which extends the base `WP_Upgrader`. The base class does the unglamorous part: download the archive, then **unpack it onto disk** before anything is copied into place.
+
+The critical detail is *where* it unpacks. `WP_Upgrader::unpack_package()` extracts into:
+
+<CodeBlock
+  lang="text"
+  host="target filesystem"
+  lines={[
+    "/wp-content/upgrade/wordpress-7.1.3/wordpress/",
+    "  ├── wp-admin/",
+    "  │   ├── setup-config.php     <- the installer's DB-config step",
+    "  │   └── install.php          <- the installer's finish step",
+    "  ├── wp-includes/",
+    "  └── ...a complete, pristine, UN-installed copy of WordPress",
+  ]}
+/>
+
+`wp-content/upgrade/` lives **under the web root**. Your web server happily serves it. For the duration of the upgrade, a full, factory-fresh copy of WordPress — including its browser-driven installer — is sitting at a path anyone can reach.
+
+Then, and only then, `update_core()` copies that staged tree over the live installation, swaps the files, and deletes the staging directory. The upgrade finishes and the window closes.
+
+<Callout type="note" title="the two moments that matter">
+  WordPress **checks** the package and lays it out on disk at one moment. It **uses** it — installs it over the live site — at a later moment. The staged files sit exposed in the gap between the two. That gap is the whole vulnerability.
+</Callout>
+
+## 2. Why that gap is a TOCTOU bug
+
+CWE-367, **Time-of-check to Time-of-use**, is the class of bug where a program validates a resource, then acts on it later, and something changes in between. Here the "resource" is the staged `wordpress/` tree, and two properties turn the gap into a weapon:
+
+- **The path is predictable.** The staging folder is named after the version string — `wordpress-7.1.3`. An attacker who knows (or can fingerprint) the version knows the exact URL. No directory listing required; Apache indexing being off changes nothing.
+- **The staged copy is a complete, un-configured WordPress.** It has not been pointed at a database yet. Its `setup-config.php` is live and waiting for someone — *anyone* — to tell it which database to use.
+
+So during the window, an unauthenticated attacker interleaves their own operation into WordPress's upgrade: they run the staged installer before `update_core()` consumes it. The "race" is simply that you have to win before the copy finishes and the directory is deleted.
+
+<FindingsTable
+  caption="What has to line up for exploitation"
+  rows={[
+    { id: "C-01", finding: "Site is running an affected version (4.7 – 7.1.3)", severity: "high", score: 8.1, fix: "Patched staging path removes the exposed window" },
+    { id: "C-02", finding: "A full-package core upgrade is in progress (incl. unattended auto-update)", severity: "high", fix: "The window only exists during the upgrade" },
+    { id: "C-03", finding: "Staged tree is reachable at the predictable /wp-content/upgrade/... path", severity: "critical", score: 9.0, fix: "7.1.4 stages outside the web root" },
+    { id: "C-04", finding: "Attacker controls a MySQL/MariaDB the target server can reach outbound", severity: "high", fix: "Egress filtering to :3306 breaks the installer's DB connect" },
+    { id: "C-05", finding: "Target PHP exposes proc_open / exec for the final payload", severity: "medium", fix: "Needed for OS command output, not for file-write RCE" },
+  ]}
+/>
+
+## 3. What actually happens in the window
+
+Strip away the race and it is just *the normal WordPress install flow, run by the wrong person, against the wrong database*:
+
+<CodeBlock
+  lang="text"
+  host="attacker -> staged installer on target"
+  lines={[
+    "1. Poll  GET /wp-content/upgrade/wordpress-7.1.3/wordpress/wp-admin/setup-config.php",
+    "         -> 200 while the upgrade is staged (the window is open)",
+    "2. POST the setup-config form, pointing it at the ATTACKER's database host",
+    "         -> staged WordPress writes a wp-config.php for a DB the attacker owns",
+    "3. Run  install.php  -> creates an administrator account in the attacker's DB",
+    "4. Log in to the staged copy as that admin (attacker knows the password)",
+    "5. Theme/Plugin Editor -> write a one-line PHP file into the staged tree",
+    "6. Request that PHP file -> it runs in the TARGET's PHP worker == RCE",
+  ]}
+/>
+
+The elegance, from the attacker's side, is that **no step requires a WordPress bug beyond the exposure itself**. Every action — configure, install, log in, edit a theme file — is a supported feature. WordPress is doing exactly what it is designed to do; it is just being driven by an outsider against a database the outsider controls, on files that should never have been reachable.
+
+Step 6 is the punchline. The PHP the attacker writes executes inside a request served by the *target's* web server, as the *target's* PHP user. `id` and `whoami` return the target's OS identity, not the attacker's. That is unauthenticated remote code execution on the host.
+
+<Callout type="warning" title="the predictable path is the sharp edge">
+  If the staging folder had an unguessable random name and lived outside the web root, none of this chains — the attacker could never find or reach `setup-config.php`. That is precisely the fix, see §6.
+</Callout>
+
+## 4. Affected versions
+
+The affected range is enormous because the staging mechanism has worked this way for years. Essentially **every maintained branch from 4.7 through 7.1.3** is vulnerable, and each got a patched release:
+
+<CodeBlock
+  lang="text"
+  host="fixed versions (upgrade to the one on your branch)"
+  lines={[
+    "7.1.x  -> 7.1.4     6.9.x -> 6.9.11    6.4.x -> 6.4.14",
+    "7.0.x  -> 7.0.8     6.8.x -> 6.8.12    ...",
+    "                    6.7.x -> 6.7.11    4.7.x -> 4.7.39 (oldest backport)",
+    "",
+    "CVSS 3.1: 8.1 HIGH  (AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H)",
+    "CWE-367 TOCTOU   |   CISA KEV, actively exploited",
+  ]}
+/>
+
+Two things stand out in that vector string. `PR:N/UI:N` — **no privileges, no user interaction**: a pure unauthenticated attack. `AC:H` — **high attack complexity**: the attacker must catch the upgrade window and have a reachable database staged, which is the only thing keeping this off a perfect 10.
+
+## 5. Why this is worse than the "high complexity" label suggests
+
+`AC:H` makes it sound like you need luck. For an opportunistic attacker watching a single site at a random moment, you do. But the business reality is harsher:
+
+<Callout type="warning" title="the window opens by itself">
+  WordPress applies minor core updates **automatically** by default. The dangerous window can therefore open with **no administrator present** — in the middle of the night, unattended, on a schedule the site owner doesn't even watch. An attacker doesn't have to trick anyone into clicking "Update"; they just have to be polling when the auto-updater fires. A monitor loop against a predictable path turns "high complexity" into "patience."
+</Callout>
+
+- **Full server compromise, not just WordPress.** Code execution as the PHP user means reading `wp-config.php` secrets, the real site database, other tenants on shared hosting, and whatever that user can reach on the network.
+- **Persistence.** A webshell dropped in the window survives the upgrade completing; the attacker no longer needs the race afterward.
+- **Blast radius beyond the site.** A compromised high-traffic WordPress site is a platform: credential harvesting from visitors, SEO spam, malware distribution, a pivot into cloud metadata and internal services.
+- **Compliance and trust.** Unauthenticated RCE on an internet-facing CMS is a reportable breach in most regimes. The CISA KEV listing means this is not theoretical — it is being exploited in the wild, which is why the federal remediation deadline was three days.
+
+If you run WordPress at any scale, "we auto-update, so we're current" is the exact posture this bug preys on. Being *mid-update* was the vulnerable state.
+
+## 6. The fix, and why it's the right one
+
+WordPress 7.1.4 does two things, and both attack the TOCTOU directly rather than the symptoms:
+
+1. **Stage outside the web root.** The extracted package no longer lives somewhere the web server will serve. There is no URL to the staged installer at all.
+2. **Validate before exposure + unpredictable naming.** Extraction must complete before any staged file is considered usable, and the staging location is no longer a plain, version-derived, guessable name.
+
+Remove web-reachability *or* remove predictability and the chain in §3 collapses at step 1. The patch does both. This is the general shape of a correct TOCTOU fix: don't try to shrink the race window, **remove the attacker's ability to touch the resource during it**.
+
+<Callout type="defence" title="what to do now">
+  - **Patch to the fixed release for your branch** (7.1.4, or the backport: 7.0.8, 6.9.11, … down to 4.7.39). This is the only real fix.
+  - **Confirm auto-updates are on** for minor core releases so the fixed version lands without you babysitting it.
+  - **Restrict outbound database access.** The exploit needs the target server to connect out to an attacker-controlled MySQL/MariaDB on `:3306`. Egress filtering breaks step 2 even on an unpatched host.
+  - **Deny web access to `/wp-content/upgrade/`** at the web-server or WAF layer as defence in depth — it should never be fetched by a browser.
+  - **Detect it.** Alert on requests to `/wp-content/upgrade/.../wp-admin/setup-config.php` or `install.php`, on outbound `:3306` from a web host that shouldn't make them, and on new/modified theme or plugin PHP files appearing during an update.
+</Callout>
+
+## 7. The public PoC — what it proves, and how to read it
+
+A reproduction kit by **raoufmaklouf** is public at [github.com/raoufmaklouf/CVE-2026-119977-PoC-](https://github.com/raoufmaklouf/CVE-2026-119977-PoC-). It is worth understanding because it is unusually honest about scope — it is a *proof*, not a weapon:
+
+- It ships a **local lab**: an unmodified `wordpress:7.1.3-php8.3-apache` image, a separate MariaDB the tester controls, and a Go client. No WordPress core files are patched and no custom plugin is planted — the point is that stock WordPress is enough.
+- The client performs the full chain from §3 against the lab: it monitors for the staged installer, completes `setup-config.php` and `install.php` against the *separate* attacker database, logs in, and uses the Theme Editor to drop a **one-shot, read-only** proof payload.
+- What it runs on the target is a **fixed, read-only command set** — `id`, `whoami`, `pwd`, `uname -a`, `ls -la`, `cat /etc/os-release` — printed with their output. No request parameter or header can inject a different command; the command list is compiled in. It then **restores the original theme file, verifies its SHA-256, and removes the staged config**, leaving the live site's `wp-config.php` and real database untouched.
+- Run mode is gated behind `--i-have-authorization` and an exact-origin **scope file**; redirects are pinned to that origin; evidence is written to a `0600` JSON transcript that deliberately stores no passwords, cookies, or nonces.
+
+<Callout type="tip" title="the control is the proof">
+  The kit's value is the differential: the same chain **succeeds on 7.1.3 and is refused on 7.1.4**, because on the patched build the staged installer simply isn't there to reach. If you study this, run it only against the bundled lab, read what any downloaded script does before running it, and treat the attacker-DB as disposable. The interesting behaviour is the exposure on the server — not the client's plumbing.
+</Callout>
+
+## The takeaway
+
+The uncomfortable lesson of CVE-2026-119977 is that **"keep it updated" and "the update is the attack surface" were true at the same time.** The defect was never a missing check — WordPress validates the package fine. It was *where the validated files waited*: a predictable, web-served folder, holding a complete installer, for exactly as long as it took to copy them into place. A resource an attacker can touch between check and use is a TOCTOU bug waiting for someone to interleave their own request. Here, that request was just the installer WordPress had already laid out for them.
+
+Patch to your branch's fixed release, filter outbound `:3306`, and watch `/wp-content/upgrade/`. The window is only open while you're updating — which, with auto-updates, is a schedule you don't control.

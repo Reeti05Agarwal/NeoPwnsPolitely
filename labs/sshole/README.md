@@ -69,6 +69,36 @@ docker exec -it sshole-lab check_crypt
 
 Read `docker logs sshole-lab` to watch sshd's view of each attempt.
 
+## Behind a corporate TLS proxy?
+
+If `docker build` fails with `certificate verify failed` while `apk` fetches
+packages, your network is running a TLS-inspecting proxy whose root CA the
+container doesn't trust. Two fixes:
+
+1. **Fetch over HTTP (already the default here).** The Dockerfile rewrites
+   `/etc/apk/repositories` to `http://`. `apk` still verifies package
+   signatures cryptographically, so this is safe for a throwaway lab, and it
+   avoids the intercepted TLS entirely. Try the build again — it should work.
+
+2. **Trust your org's root CA (needed if HTTP is also blocked, or you want
+   HTTPS).** Export the proxy's root CA from your host's trust store and append
+   it to the image's bundle *before* any `apk` call — appending directly avoids
+   the chicken-and-egg of needing `apk` to install the certs:
+
+   ```bash
+   # On the host (Debian/Ubuntu), copy your org root CA into the build context:
+   cp /usr/local/share/ca-certificates/<your-org-root-ca>.crt ./corp-root-ca.crt
+   ```
+
+   Then add this near the top of the Dockerfile, right after `FROM`:
+
+   ```dockerfile
+   COPY corp-root-ca.crt /tmp/corp-root-ca.crt
+   RUN cat /tmp/corp-root-ca.crt >> /etc/ssl/cert.pem
+   ```
+
+   (You can drop the `sed ... http://` line once the CA is trusted.)
+
 ## Clean up
 
 ```bash

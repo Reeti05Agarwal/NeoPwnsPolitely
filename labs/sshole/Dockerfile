@@ -15,6 +15,13 @@
 
 FROM alpine:3.19
 
+# Some networks (corporate TLS-inspecting proxies) break apk's HTTPS fetch with
+# a "certificate verify failed" error. apk verifies package signatures itself,
+# so fetching over plain HTTP is safe for this throwaway lab and sidesteps the
+# intercepted TLS. If HTTP is also blocked, trust your org's root CA instead —
+# see README.md ("Behind a corporate TLS proxy?").
+RUN sed -i 's|https://|http://|g' /etc/apk/repositories
+
 RUN apk add --no-cache openssh-server shadow \
  && ssh-keygen -A
 
